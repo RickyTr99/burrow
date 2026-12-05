@@ -22,7 +22,7 @@ static const uint16_t trapped[] = {
     NR_lremovexattr, NR_getcwd, NR_inotify_add_watch, NR_mknodat, NR_mkdirat, NR_unlinkat, NR_symlinkat,
     NR_linkat, NR_renameat, NR_statfs, NR_fstatfs, NR_truncate, NR_faccessat, NR_chdir, NR_fchmodat, NR_fchownat, NR_fchown,
     NR_openat, NR_readlinkat, NR_getdents64, NR_newfstatat, NR_fstat, NR_utimensat, NR_rt_sigaction, NR_rt_sigprocmask,
-    NR_rt_sigreturn,
+    NR_rt_sigreturn, NR_rt_sigsuspend,
     NR_setregid, NR_setgid, NR_setreuid, NR_setuid, NR_setresuid, NR_getresuid, NR_setresgid, NR_getresgid,
     NR_setfsuid, NR_setfsgid, NR_getgroups, NR_setgroups, NR_uname, NR_getuid, NR_geteuid, NR_getgid, NR_getegid, NR_bind, NR_connect,
     NR_execve, NR_renameat2, NR_execveat, NR_statx, NR_openat2, NR_faccessat2, NR_fchmodat2, NR_sendmsg,
@@ -1482,6 +1482,20 @@ static void on_trap(struct ksiginfo* info, struct kucontext* uc) {
     if (info->syscall == NR_rt_sigprocmask) {
         x[0] = (uint64_t) do_sigprocmask(&uc->sigmask, (long) x[0], (const uint64_t*) x[1], (uint64_t*) x[2],
                                          (long) x[3]);
+        return;
+    }
+    if (info->syscall == NR_rt_sigsuspend) {
+        /* The wait's mask is the thread's while a signal's handler runs, and
+         * that handler returns through a trapped rt_sigreturn: with SIGSYS in
+         * the mask the kernel kills the process (Bun's GC stops threads with
+         * SIGPWR and a sigsuspend of ~[PWR]). */
+        uint64_t mask;
+        if (x[1] != 8 || x[0] == 0) {
+            x[0] = (uint64_t) -EINVAL;
+            return;
+        }
+        mask = *(const uint64_t*) x[0] & ~SIGSYS_BIT;
+        x[0] = (uint64_t) sys(NR_rt_sigsuspend, &mask, 8, 0, 0);
         return;
     }
     if (info->syscall == NR_rt_sigreturn) {
