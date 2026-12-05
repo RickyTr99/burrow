@@ -59,7 +59,7 @@ struct sock_filter {
  * 5.11), and it runs no filter at all for those syscalls, Android's neither. */
 long install_filter(void) {
     uint64_t gadget = (uint64_t) burrow_gadget;
-    struct sock_filter f[N_TRAPPED + 80];
+    struct sock_filter f[N_TRAPPED + 128];
     int i = 0;
     f[i++] = (struct sock_filter){LD_ABS, 0, 0, 4}; /* arch */
     f[i++] = (struct sock_filter){JEQ, 1, 0, AUDIT_ARCH_AARCH64};
@@ -125,6 +125,21 @@ long install_filter(void) {
     f[i++] = (struct sock_filter){LD_ABS, 0, 0, 0}; /* nr again: a jump to the trap */
     f[i++] = (struct sock_filter){JEQ, TO_TRAP, 0, NR_recvfrom};
     f[i++] = (struct sock_filter){RET, 0, 0, RET_ALLOW};
+    /* The waits that take a signal mask trap with one, see masked_wait(). */
+    static const struct { uint16_t nr, arg; } waits[] = {
+        {NR_epoll_pwait, 4}, {NR_epoll_pwait2, 4}, {NR_ppoll, 3}, {NR_pselect6, 5},
+    };
+    for (unsigned w = 0; w < sizeof(waits) / sizeof(*waits); w++) {
+        uint32_t lo = 16 + 8 * waits[w].arg;
+        f[i++] = (struct sock_filter){JEQ, 0, 7, waits[w].nr};
+        f[i++] = (struct sock_filter){LD_ABS, 0, 0, lo};
+        f[i++] = (struct sock_filter){JEQ, 0, 2, 0};
+        f[i++] = (struct sock_filter){LD_ABS, 0, 0, lo + 4};
+        f[i++] = (struct sock_filter){JEQ, 2, 0, 0};
+        f[i++] = (struct sock_filter){LD_ABS, 0, 0, 0}; /* nr again: a jump to the trap */
+        f[i++] = (struct sock_filter){JEQ, TO_TRAP, 0, waits[w].nr};
+        f[i++] = (struct sock_filter){RET, 0, 0, RET_ALLOW};
+    }
     /* ptrace(PTRACE_TRACEME) only, see do_traceme(). */
     f[i++] = (struct sock_filter){JEQ, 0, 3, NR_ptrace};
     f[i++] = (struct sock_filter){LD_ABS, 0, 0, 16}; /* args[0], low half */
@@ -1472,6 +1487,35 @@ static void count(const struct ksiginfo* info, uint64_t* sums, uint64_t start) {
 
 /* -- Handler ------------------------------------------------------------------------------- */
 
+/* A wait's signal mask is the thread's while a signal's handler runs, and that
+ * handler returns through a trapped rt_sigreturn: with SIGSYS in the mask the
+ * kernel kills the process (Bun stops its threads with SIGPWR and a
+ * sigsuspend of ~[PWR]). The call goes on with SIGSYS out of the mask, @arg
+ * the argument pointing to it and @size the one with its size. */
+static long masked_wait(long nr, const uint64_t* x, int arg, int size) {
+    uint64_t a[6], mask;
+    for (int i = 0; i < 6; i++) a[i] = x[i];
+    if (a[arg] != 0 && a[size] == 8) {
+        mask = *(const uint64_t*) a[arg] & ~SIGSYS_BIT;
+        a[arg] = (uint64_t) &mask;
+    }
+    return sys6(nr, (long) a[0], (long) a[1], (long) a[2], (long) a[3], (long) a[4], (long) a[5]);
+}
+
+/* pselect6() takes its mask in a {pointer, size} pair, the last argument. */
+static long masked_pselect(const uint64_t* x) {
+    uint64_t a[6], pair[2], mask;
+    const uint64_t* in = (const uint64_t*) x[5];
+    for (int i = 0; i < 6; i++) a[i] = x[i];
+    if (in != 0 && in[0] != 0 && in[1] == 8) {
+        mask = *(const uint64_t*) in[0] & ~SIGSYS_BIT;
+        pair[0] = (uint64_t) &mask;
+        pair[1] = 8;
+        a[5] = (uint64_t) pair;
+    }
+    return sys6(NR_pselect6, (long) a[0], (long) a[1], (long) a[2], (long) a[3], (long) a[4], (long) a[5]);
+}
+
 static void on_trap(struct ksiginfo* info, struct kucontext* uc) {
     uint64_t* x = uc->mcontext.regs;
     if (cfg.fs_child != 0) take_child_root();
@@ -1485,18 +1529,22 @@ static void on_trap(struct ksiginfo* info, struct kucontext* uc) {
         return;
     }
     if (info->syscall == NR_rt_sigsuspend) {
-        /* The wait's mask is the thread's while a signal's handler runs, and
-         * that handler returns through a trapped rt_sigreturn: with SIGSYS in
-         * the mask the kernel kills the process (Bun's GC stops threads with
-         * SIGPWR and a sigsuspend of ~[PWR]). */
-        uint64_t mask;
-        if (x[1] != 8 || x[0] == 0) {
-            x[0] = (uint64_t) -EINVAL;
-            return;
-        }
-        mask = *(const uint64_t*) x[0] & ~SIGSYS_BIT;
-        x[0] = (uint64_t) sys(NR_rt_sigsuspend, &mask, 8, 0, 0);
+        x[0] = (uint64_t) masked_wait(NR_rt_sigsuspend, x, 0, 1);
         return;
+    }
+    switch (info->syscall) {
+    case NR_epoll_pwait:
+    case NR_epoll_pwait2:
+        x[0] = (uint64_t) masked_wait(info->syscall, x, 4, 5);
+        return;
+    case NR_ppoll:
+        x[0] = (uint64_t) masked_wait(NR_ppoll, x, 3, 4);
+        return;
+    case NR_pselect6:
+        x[0] = (uint64_t) masked_pselect(x);
+        return;
+    default:
+        break;
     }
     if (info->syscall == NR_rt_sigreturn) {
         /* The mask in the frame comes back with no rt_sigprocmask(): a handler

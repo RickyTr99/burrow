@@ -48,6 +48,38 @@ if pid == 0:
 status = os.waitpid(pid, 0)[1]
 ok(os.WIFEXITED(status) and os.WEXITSTATUS(status) == 0,
    "a mask with SIGSYS from a signal frame (FEX's handler) leaves SIGSYS unblocked, the rest blocked")
+class Timespec(ctypes.Structure):
+    _fields_ = [("sec", ctypes.c_long), ("nsec", ctypes.c_long)]
+
+
+def interrupted_wait(name):
+    # A wait with every signal but SIGALRM blocked, ended by SIGALRM, whose handler returns
+    # through a trapped rt_sigreturn: the wait's mask must not carry SIGSYS.
+    signal.signal(signal.SIGALRM, lambda *args: None)
+    full = ctypes.create_string_buffer(128)
+    libc.sigfillset(full)
+    libc.sigdelset(full, signal.SIGALRM)
+    long_wait = Timespec(5, 0)
+    signal.setitimer(signal.ITIMER_REAL, 0.1)
+    if name == "sigsuspend":
+        r = libc.sigsuspend(full)
+    elif name == "ppoll":
+        r = libc.ppoll(None, 0, ctypes.byref(long_wait), full)
+    elif name == "pselect":
+        r = libc.pselect(0, None, None, None, ctypes.byref(long_wait), full)
+    else:
+        events = ctypes.create_string_buffer(16)
+        r = libc.epoll_pwait(libc.epoll_create1(0), events, 1, 5000, full)
+    os._exit(0 if r == -1 and ctypes.get_errno() == 4 else 1)  # EINTR
+
+
+for name in ("sigsuspend", "ppoll", "pselect", "epoll_pwait"):
+    pid = os.fork()
+    if pid == 0:
+        interrupted_wait(name)
+    status = os.waitpid(pid, 0)[1]
+    ok(os.WIFEXITED(status) and os.WEXITSTATUS(status) == 0,
+       name + " with a mask blocking all but SIGALRM, ended by SIGALRM, does not kill the process")
 signal.pthread_sigmask(signal.SIG_BLOCK, [signal.SIGSYS])
 ok(signal.SIGSYS not in signal.pthread_sigmask(signal.SIG_BLOCK, []), "sigprocmask does not block SIGSYS")
 sys.exit(1 if fails else 0)
